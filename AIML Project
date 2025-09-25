@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""
+delivery_agent.py
+
+Single-file implementation for CSA2001 Project 1:
+Autonomous delivery agent on 2D grid with static/dynamic obstacles.
+
+Usage:
+    python delivery_agent.py --map maps/small.map --planner astar --mode deterministic
+    python delivery_agent.py --map maps/dynamic.map --planner ucs --mode unpredictable --seed 42
+
+Outputs:
+ - log file `runlog_<timestamp>.log` with step-by-step actions and replanning events
+ - results CSV `results_<timestamp>.csv` when running experiments
+"""
+
+import argparse
+import heapq
+import time
+import os
+import csv
+import random
+from collections import deque, defaultdict, namedtuple
+
+# -------------------------
+# Helper data structures
+# -------------------------
+Point = namedtuple("Point", ["r", "c"])
+PlanResult = namedtuple("PlanResult", ["path", "cost", "nodes_expanded", "time_ms"])
+
+# -------------------------
+# GridMap
+# -------------------------
+class GridMap:
+    def __init__(self, grid, start, goal, moving_obstacles=None):
+        """
+        grid: 2D list of ints >=1 (cost) or 0 for static blocked
+        start, goal: Point
+        moving_obstacles: list of MovingObstacle
+        """
+        self.grid = grid
+        self.rows = len(grid)
+        self.cols = len(grid[0]) if self.rows else 0
+        self.start = start
+        self.goal = goal
+        self.moving_obstacles = moving_obstacles or []
+        self.min_cost = min(cell for row in grid for cell in row if cell > 0)
+
+    def in_bounds(self, p):
+        return 0 <= p.r < self.rows and 0 <= p.c < self.cols
+
+    def passable(self, p):
+        return self.in_bounds(p) and self.grid[p.r][p.c] > 0
+
+    def cell_cost(self, p):
+        return self.grid[p.r][p.c]
+
+    def is_occupied_by_obstacle(self, p, t):
+        """Return True if ANY moving obstacle occupies cell p at time t."""
+        for obs in self.moving_obstacles:
+            if obs.occupies(p, t):
+                return True
+        return False
+
+# -------------------------
+# Moving obstacles
+# -------------------------
+class MovingObstacle:
+    def __init__(self, schedule=None, path=None, start_time=0, unpredictable=False, rng=None):
+        """
+        Two modes:
+         - schedule: dict mapping time -> Point (deterministic known schedule).
+         - path: list of Points repeated or followed deterministically (start_time included).
+         - unpredictable: if True, the obstacle will move randomly at each time step (for testing local search).
+        rng: random.Random instance for unpredictable moves
+        """
+        self.schedule = schedule  # {t: Point}
+        self.path = path
+        self.start_time = start_time
+        self.unpredictable = unpredictable
+        self.rng = rng or random.Random()
+
+    def occupies(self, p, t):
+        if self.schedule:
+            return t in self.schedule and self.schedule[t] == p
+        if self.path:
+            idx = max(0, t - self.start_time)
+            pos = self.path[idx % len(self.path)]
+            return pos == p
+        # unpredictable: we can't know future positions reliably (simulate occupancy externally)
+        return False
+
+    def unpredictable_move(self, current_pos, neighbors):
+        # For simulation only: chooses a random neighbor or stay
+        choices = neighbors + [current_pos]
+        return self.rng.choice(choices)
+
+# -------------------------
+# Planners
+# -------------------------
+def bfs_plan(gridmap):
+    """Breadth-first search ignoring varying costs (treat edges equally)."""
+    start = gridmap.start
+    goal = gridmap.goal
+    frontier = deque([start])
+    came_from = {start: None}
+    nodes = 0
+    start_time = time.time()
+    while frontier:
+        current = frontier.popleft()
+        nodes += 1
+        if current == goal:
+            break
+        for nbr in neighbors4(current, gridmap):
+            if nbr not in came_from:
+                came_from[nbr] = current
+                frontier.append(nbr)
+    elapsed = (time.time() - start_time) * 1000
+    if goal not in came_from:
+        return PlanResult(path=None, cost=float('inf'), nodes_expanded=nodes, time_ms=elapsed)
+    # reconstruct
+    path = reconstruct_path(came_from, start, goal)
+    cost = path_cost(gridmap, path)
+    return PlanResult(path=path, cost=cost, nodes_expanded=nodes, time_ms=elapsed)
+
+def ucs_plan(gridmap):
+    """Uniform-cost search that accounts for cell movement costs."""
+    start = gridmap.start
+    goal = gridmap.goal
+    frontier = []
+    heapq.heappush(frontier, (0, start))
+    came_from = {start: None}
+    cost_so_far = {start: 0}
+    nodes = 0
+    start_time = time.time()
+    while frontier:
+        g, current = heapq.heappop(frontier)
+        nodes += 1
+        if current == goal:
+            break
+        for nbr in neighbors4(current, gridmap):
+            step_cost = gridmap.cell_cost(nbr)
+            new_cost = cost_so_far[current] + step_cost
+            if nbr not in cost_so_far or new_cost < cost_so_far[nbr]:
+                cost_so_far[nbr] = new_cost
+                heapq.heappush(frontier, (new_cost, nbr))
+                came_from[nbr] = current
+    elapsed = (time.time() - start_time) * 1000
+    if goal not in came_from:
+        return PlanResult(path=None, cost=float('inf'), nodes_expanded=nodes, time_ms=elapsed)
+    path = reconstruct_path(came_from, start, goal)
+    cost = cost_so_far[goal]
+    return PlanResult(path=path, cost=cost, nodes_expanded=nodes, time_ms=elapsed)
+
+def astar_plan(gridmap):
+    """A* using admissible heuristic = Manhattan * min_cost."""
+    start = gridmap.start
+    goal = gridmap.goal
+    min_cost = gridmap.min_cost
+    def heuristic(a,b):
+        return (abs(a.r-b.r) + abs(a.c-b.c)) * min_cost
+
+    frontier = []
+    heapq.heappush(frontier, (heuristic(start, goal), 0, start))
+    came_from = {start: None}
+    cost_so_far = {start: 0}
+    nodes = 0
+    start_time = time.time()
+    while frontier:
+        f, g, current = heapq.heappop(frontier)
+        nodes += 1
+        if current == goal:
+            break
+        for nbr in neighbors4(current, gridmap):
+            step_cost = gridmap.cell_cost(nbr)
+            new_g = cost_so_far[current] + step_cost
+            if nbr not in cost_so_far or new_g < cost_so_far[nbr]:
+                cost_so_far[nbr] = new_g
+                new_f = new_g + heuristic(nbr, goal)
+                heapq.heappush(frontier, (new_f, new_g, nbr))
+                came_from[nbr] = current
+    elapsed = (time.time() - start_time) * 1000
+    if goal not in came_from:
+        return PlanResult(path=None, cost=float('inf'), nodes_expanded=nodes, time_ms=elapsed)
+    path = reconstruct_path(came_from, start, goal)
+    cost = cost_so_far[goal]
+    return PlanResult(path=path, cost=cost, nodes_expanded=nodes, time_ms=elapsed)
+
+# -------------------------
+# Local search replanning (simulated annealing to repair path)
+# -------------------------
+def simulated_annealing_repair(gridmap, initial_path, current_time, horizon=20, max_iters=500, seed=None):
+    """
+    Try to repair a path to avoid conflicts with dynamic obstacles (unpredictable mode).
+    This is a lightweight SA that randomly modifies the path by inserting small detours
+    and accepts improvements or probabilistically worse solutions.
+    Returns new_path or None if failed.
+    """
+    rng = random.Random(seed)
+    if not initial_path:
+        return None
+    # objective: minimize predicted future conflicts within horizon then path cost
+    def score(path):
+        conflicts = 0
+        t = current_time
+        for p in path:
+            if gridmap.is_occupied_by_obstacle(p, t):
+                conflicts += 1000
+            t += 1
+            if t > current_time + horizon:
+                break
+        return conflicts + path_cost(gridmap, path) / 100.0  # scale costs
+
+    cand = list(initial_path)
+    best = cand[:]
+    best_score = score(best)
+    temp0 = 10.0
+    for it in range(max_iters):
+        T = temp0 * (1 - it / max_iters)
+        # propose random local modification: pick index and try to replace a step with a 2-step detour
+        if len(cand) < 3:
+            break
+        i = rng.randrange(1, len(cand)-1)
+        # choose neighbor of cand[i-1] that is not cand[i] and passable
+        prev = cand[i-1]
+        options = [n for n in neighbors4(prev, gridmap) if n != cand[i] and gridmap.passable(n)]
+        if not options:
+            continue
+        new_node = rng.choice(options)
+        # build new candidate: prev -> new_node -> current(i) ... (simple insertion)
+        new_cand = cand[:i] + [new_node] + cand[i:]
+        # possibly shorten loops
+        new_cand = remove_cycles(new_cand)
+        sc = score(new_cand)
+        delta = sc - best_score
+        accept = False
+        if sc < best_score:
+            accept = True
+        else:
+            # probabilistic
+            if rng.random() < pow(2.71828, -delta / (T+1e-9)):
+                accept = True
+        if accept:
+            cand = new_cand
+            if sc < best_score:
+                best = cand[:]
+                best_score = sc
+        # early exit if no conflicts
+        if best_score < 1000:  # no conflict pref
+            break
+    # final check: no occupancy conflict within horizon
+    conflicts = 0
+    t = current_time
+    for p in best:
+        if gridmap.is_occupied_by_obstacle(p, t):
+            conflicts += 1
+        t += 1
+        if t > current_time + horizon:
+            break
+    if conflicts == 0:
+        return best
+    return None
+
+# -------------------------
+# Utility functions
+# -------------------------
+def neighbors4(p, gridmap):
+    deltas = [(-1,0),(1,0),(0,-1),(0,1)]
+    for dr,dc in deltas:
+        np = Point(p.r+dr, p.c+dc)
+        if gridmap.in_bounds(np) and gridmap.passable(np):
+            yield np
+
+def reconstruct_path(came_from, start, goal):
+    cur = goal
+    path = []
+    while cur is not None:
+        path.append(cur)
+        cur = came_from.get(cur)
+    path.reverse()
+    return path
+
+def path_cost(gridmap, path):
+    if not path: return float('inf')
+    # cost excludes start's cell cost typically, but we'll sum costs of entering nodes excluding start:
+    total = 0
+    for p in path[1:]:
+        total += gridmap.cell_cost(p)
+    return total
+
+def remove_cycles(path):
+    seen = {}
+    new = []
+    for p in path:
+        if p in seen:
+            # remove loop between seen[p] and current
+            idx = seen[p]
+            new = new[:idx+1]
+        else:
+            seen[p] = len(new)
+            new.append(p)
+    return new
+
+# -------------------------
+# Simulator: executes plan, triggers replanning if needed
+# -------------------------
+class Simulator:
+    def __init__(self, gridmap, planner_func, replanner_func=None, log=None, seed=None):
+        self.gridmap = gridmap
+        self.planner_func = planner_func
+        self.replanner_func = replanner_func
+        self.time = 0
+        self.agent_pos = gridmap.start
+        self.path = None
+        self.log_lines = []
+        self.log = log or (lambda s: self._default_log(s))
+        self.seed = seed
+        self.rng = random.Random(seed)
+
+    def _default_log(self, s):
+        self.log_lines.append(f"[t={self.time}] {s}")
+
+    def simulate(self, max_steps=1000, replanning_on_conflict=True):
+        """Run simulation until goal or max_steps. Returns dict of stats."""
+        stats = {
+            "replans": 0,
+            "path_cost": None,
+            "nodes_expanded": 0,
+            "runtime_ms": 0,
+            "steps": 0,
+            "success": False
+        }
+        t0 = time.time()
+        # initial plan
+        plan_res = self.planner_func(self.gridmap)
+        stats["nodes_expanded"] += plan_res.nodes_expanded
+        if plan_res.path is None:
+            self.log("No path found by planner initially.")
+            stats["runtime_ms"] = (time.time()-t0)*1000
+            return stats
+        self.path = plan_res.path
+        self.log(f"Initial plan length {len(self.path)} cost {plan_res.cost:.1f}")
+        step_i = 1  # index along path (0 is start)
+        while self.time < max_steps:
+            # move obstacles if unpredictable: update their internal positions (simulate external world)
+            for obs in self.gridmap.moving_obstacles:
+                if obs.unpredictable and obs.path:
+                    # move randomly among neighbors of its current pos
+                    cur_idx = (self.time - obs.start_time)
+                    if cur_idx < 0:
+                        continue
+                    cur_pos = obs.path[cur_idx % len(obs.path)]
+                    # compute neighbor positions that are in bounds (we treat grid as passable for obstacles)
+                    neighbors = []
+                    for dr,dc in [(-1,0),(1,0),(0,-1),(0,1)]:
+                        np = Point(cur_pos.r+dr, cur_pos.c+dc)
+                        if 0 <= np.r < self.gridmap.rows and 0 <= np.c < self.gridmap.cols:
+                            neighbors.append(np)
+                    newpos = obs.unpredictable_move(cur_pos, neighbors)
+                    # for unpredictable, we update schedule map to reflect current occupancy at this time
+                    if obs.schedule is None:
+                        obs.schedule = {}
+                    obs.schedule[self.time] = newpos
+
+            # plan ahead: check next step
+            if step_i >= len(self.path):
+                # reached goal
+                self.agent_pos = self.path[-1]
+                self.log("Reached goal.")
+                stats["success"] = True
+                break
+            next_cell = self.path[step_i]
+            # if the next cell is currently occupied at time+1, we must replan (deterministic known obstacles)
+            occupied_at_next = self.gridmap.is_occupied_by_obstacle(next_cell, self.time+1)
+            if occupied_at_next:
+                self.log(f"Conflict detected: next cell {next_cell} occupied at t={self.time+1}")
+                if replanning_on_conflict:
+                    # try replanning from current position (update grid start temporarily)
+                    stats["replans"] += 1
+                    # Temporarily set map start to agent_pos and preserve goal
+                    saved_start = self.gridmap.start
+                    self.gridmap.start = self.agent_pos
+                    plan_res = self.planner_func(self.gridmap)
+                    stats["nodes_expanded"] += plan_res.nodes_expanded
+                    self.gridmap.start = saved_start
+                    if plan_res.path is None:
+                        self.log("Replanner failed to find path — trying local repair if available.")
+                        if self.replanner_func:
+                            repaired = self.replanner_func(self.gridmap, self.path[step_i:], self.time)
+                            if repaired:
+                                # rebuild new path = [agent_pos] + repaired
+                                self.path = [self.agent_pos] + repaired
+                                step_i = 1
+                                self.log("Local repair succeeded; resuming.")
+                            else:
+                                self.log("Local repair failed. Aborting.")
+                                break
+                        else:
+                            self.log("No replanner available — abort.")
+                            break
+                    else:
+                        # new plan from agent_pos included start == agent_pos
+                        self.path = plan_res.path
+                        step_i = 1
+                        self.log(f"Replanned: new path length {len(self.path)} cost {plan_res.cost:.1f}")
+                else:
+                    self.log("Conflict detected but replanning disabled. Waiting/stuck.")
+                    break
+            else:
+                # move agent
+                self.agent_pos = next_cell
+                self.log(f"Moved to {self.agent_pos}")
+                step_i += 1
+                stats["steps"] += 1
+            self.time += 1
+        stats["runtime_ms"] = (time.time()-t0)*1000
+        if stats["success"]:
+            stats["path_cost"] = path_cost(self.gridmap, self.path)
+        else:
+            stats["path_cost"] = float('inf')
+        return stats
+
+# -------------------------
+# Map loader and sample maps
+# -------------------------
+def parse_map_file(path):
+    """
+    Map format (simple):
+    R C
+    start_r start_c
+    goal_r goal_c
+    Then R lines each with C ints (0 = wall, >0 movement cost)
+    Optionally after grid: number_of_moving_obstacles
+    Then for each moving obstacle:
+      MODE mode_name (schedule/path/unpredictable)
+      if schedule:
+         K
+         t r c (K lines)
+      if path:
+         L
+         r c (L lines)
+      if unpredictable:
+         L
+         r c (L lines)  (path used as seed positions)
+    """
+    with open(path, 'r') as f:
+        tokens = f.read().strip().split()
+    it = iter(tokens)
+    R = int(next(it)); C = int(next(it))
+    sr = int(next(it)); sc = int(next(it))
+    gr = int(next(it)); gc = int(next(it))
+    grid = []
+    for _ in range(R):
+        row = []
+        for _ in range(C):
+            row.append(int(next(it)))
+        grid.append(row)
+    moving_obstacles = []
+    try:
+        M = int(next(it))
+    except StopIteration:
+        M = 0
+    for _ in range(M):
+        mode = next(it)
+        if mode == "schedule":
+            K = int(next(it))
+            schedule = {}
+            for _k in range(K):
+                t = int(next(it)); r = int(next(it)); c = int(next(it))
+                schedule[t] = Point(r,c)
+            moving_obstacles.append(MovingObstacle(schedule=schedule))
+        elif mode == "path":
+            L = int(next(it))
+            path = []
+            for _l in range(L):
+                r = int(next(it)); c = int(next(it))
+                path.append(Point(r,c))
+            moving_obstacles.append(MovingObstacle(path=path, start_time=0))
+        elif mode == "unpredictable":
+            L = int(next(it))
+            path = []
+            for _l in range(L):
+                r = int(next(it)); c = int(next(it))
+                path.append(Point(r,c))
+            moving_obstacles.append(MovingObstacle(path=path, start_time=0, unpredictable=True))
+        else:
+            raise ValueError("Unknown obstacle mode " + mode)
+    return GridMap(grid=grid, start=Point(sr,sc), goal=Point(gr,gc), moving_obstacles=moving_obstacles)
+
+# -------------------------
+# CLI + experiment runner
+# -------------------------
+def get_planner_by_name(name):
+    if name == "bfs": return bfs_plan
+    if name == "ucs": return ucs_plan
+    if name == "astar": return astar_plan
+    raise ValueError("Unknown planner: " + name)
+
+def main_cli():
+    parser = argparse.ArgumentParser(description="Delivery agent simulator")
+    parser.add_argument("--map", required=True, help="Path to map file")
+    parser.add_argument("--planner", choices=["bfs","ucs","astar"], default="astar")
+    parser.add_argument("--mode", choices=["deterministic","unpredictable"], default="deterministic")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--outdir", default="runs")
+    parser.add_argument("--run-experiment", action="store_true", help="Run planner experiment (single run collects stats)")
+    args = parser.parse_args()
+
+    gridmap = parse_map_file(args.map)
+    # if unpredictable mode, mark obstacles unpredictable
+    if args.mode == "unpredictable":
+        for obs in gridmap.moving_obstacles:
+            obs.unpredictable = True
+    planner = get_planner_by_name(args.planner)
+    # use simulated annealing local repair
+    replanner = simulated_annealing_repair
+
+    os.makedirs(args.outdir, exist_ok=True)
+    timestamp = int(time.time())
+    logfile = os.path.join(args.outdir, f"runlog_{timestamp}.log")
+    def logger(s):
+        with open(logfile, "a") as lf:
+            lf.write(s + "\n")
+        print(s)
+
+    sim = Simulator(gridmap, planner, replanner_func=replanner, log=logger, seed=args.seed)
+    stats = sim.simulate(max_steps=1000, replanning_on_conflict=True)
+    # final print
+    logger("=== RUN SUMMARY ===")
+    for k,v in stats.items():
+        logger(f"{k}: {v}")
+    # save results csv
+    csvfile = os.path.join(args.outdir, f"results_{timestamp}.csv")
+    with open(csvfile, "w", newline='') as cf:
+        writer = csv.writer(cf)
+        writer.writerow(["planner","map","mode","seed","replans","path_cost","nodes_expanded","runtime_ms","steps","success"])
+        writer.writerow([args.planner, args.map, args.mode, args.seed, stats["replans"], stats["path_cost"], stats["nodes_expanded"], stats["runtime_ms"], stats["steps"], stats["success"]])
+    logger(f"Logs: {logfile}  Results: {csvfile}")
+
+if __name__ == "__main__":
+    main_cli()
